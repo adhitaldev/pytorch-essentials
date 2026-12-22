@@ -4,7 +4,10 @@ In HRNetW32, every modules downstream of 'incre_modules' make up the complete Im
 in the official HRNet documentation.
 Original paper: "Deep High-Resolution Represetntaion Learning for Human Pose Estimation" (Sun, et. all)
 """
-import math
+
+from xml.parsers.expat import model
+from matplotlib.pyplot import step
+from matplotlib.pyplot import step
 import numpy as np
 import os
 import random
@@ -13,26 +16,13 @@ import torch
 import tqdm
 import torch.nn as nn
 from torchvision import transforms
-from torchvision.transforms import v2 as T
+from torchvision.transforms import v2 as V2T
 import torchvision.transforms.functional as TF
 from torch.utils.data import Dataset, DataLoader
 from torch.optim.lr_scheduler import CosineAnnealingLR
 import timm
 from PIL import Image
-from torch_vision.vision_utils import annotate_key_points_on_image, visualize_tensor_image, get_pil_image_from_torch_tensor, denormalize_image_tensor, gridify_multiple_tensor_images
-from torch_vision.keypt_hrnet_dataset import HRnetKeypointDetectionDataset, create_keypt_hrnet_dataset, get_annotation_dict_from_dog_pose_images, get_idx_keypoints_dog_pose_dataset, get_idx_class_dog_pose_dataset
-from torch_vision.keypt_utils import create_keypts_output_infrastructure, generate_final_analytics, load_keypts_env, EPOCH, STEP, LR, LOSS, TRAIN_LOSS, VALIDATION_LOSS, MEAN_PIXEL_ERROR, MEDIAN_PIXEL_ERROR,PRECISION, RECALL, F1_SCORE
-from utils.model_utils import write_to_csv, read_from_csv
-
-IN_H, IN_W = 256, 192 # Standard HRnet input dimension
-hrnet_mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-hrnet_std  = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-
-DISTANCE_THRESHOLD=5.0
-CONFIDENCE_THRESHOLD=0.2
-
-# Keep track of global steps
-steps = 0
+from torch_vision.vision_utils import annotate_key_points_on_image, get_pil_image_from_torch_tensor, denormalize_image_tensor, gridify_multiple_tensor_images
 
 class HRNetCustomPoseEstimator(nn.Module):
   def __init__(self, backbone, num_keypoints=9, freeze_backbone=True):
@@ -109,33 +99,88 @@ class HRNetCustomPoseEstimator(nn.Module):
     # Map to keypoint heatmaps: shape (Batch, 9, 64, 48)
     return self.keypoint_head(high_res_features)
  
+import torch
 
-def decode_heatmaps(heatmaps, img_size=(256, 192)):
-    """ 
-    Extracts the (x, y) coordinates from the heatmap tensors
-    original_img_size in (H, W)
+
+@torch.no_grad()
+def decode_heatmaps(heatmaps, img_size=(256, 192), subpixel=True):
+  """
+    Extracts continuous (x, y) coordinates and peak confidences from heatmap tensors.
+    
+    Args:
+        heatmaps: Tensor of shape (B, K, H_map, W_map) or (K, H_map, W_map)
+        img_size: Tuple (target_h, target_w)
+        subpixel: Whether to apply continuous parabolic peak refinement
+        
+    Returns:
+        keypoints:  NumPy array of shape (B, K, 2) [or (K, 2) if input was 3D]
+        confidence: NumPy array of shape (B, K)    [or (K,) if input was 3D]
     """
-    batch_size, num_keypoints, h_map, w_map = heatmaps.shape
-    target_h, target_w  = img_size
+  was_3d = heatmaps.dim() == 3
+  if was_3d:
+    heatmaps = heatmaps.unsqueeze(0)
 
-    # Reshape heatmap to 2D matrix per keypoint: (Batch, Num_Keypoints, H_map * W_map)
-    heatmaps_reshaped = heatmaps.reshape(batch_size, num_keypoints, -1)
+  batch_size, num_keypoints, h_map, w_map = heatmaps.shape
+  target_h, target_w = img_size
+  stride_x = target_w / w_map
+  stride_y = target_h / h_map
 
-    # Find the pixel index with maximum probability response
-    maxvals, idx = torch.max(heatmaps_reshaped, dim=2)
+  # 1. Flatten and find peak index & confidence
+  heatmaps_reshaped = heatmaps.reshape(batch_size, num_keypoints, -1)
+  maxvals, idx = torch.max(heatmaps_reshaped, dim=2)  # [B, K]
 
-    # Convert 1D flattened index back into (x, y) grid coordinates
-    preds = torch.zeros((batch_size, num_keypoints, 2), device=heatmaps.device)
-    preds[:, :, 0] = (idx % w_map).float()  * (target_w / w_map)  # x coordinate on heatmap
-    preds[:, :, 1] = (idx // w_map).float()  * (target_h / h_map) # y coordinate on heatmap
+  px = (idx % w_map).long()  # [B, K]
+  py = (idx // w_map).long()  # [B, K]
 
-    # Squeeze batch dimension for single-image inference
-    keypoints = preds[0].cpu().numpy()
-    confidence = maxvals[0].cpu().numpy()
-    return keypoints, confidence
+  shift_x = torch.zeros_like(maxvals)
+  shift_y = torch.zeros_like(maxvals)
+
+  # 2. Vectorized continuous sub-pixel refinement
+  if subpixel:
+    px_plus = torch.clamp(px + 1, max=w_map - 1)
+    px_minus = torch.clamp(px - 1, min=0)
+    py_plus = torch.clamp(py + 1, max=h_map - 1)
+    py_minus = torch.clamp(py - 1, min=0)
+
+    b_idx = (
+        torch.arange(batch_size, device=heatmaps.device)
+        .view(batch_size, 1)
+        .expand(batch_size, num_keypoints)
+    )
+    k_idx = (
+        torch.arange(num_keypoints, device=heatmaps.device)
+        .view(1, num_keypoints)
+        .expand(batch_size, num_keypoints)
+    )
+
+    dx = (
+        heatmaps[b_idx, k_idx, py, px_plus]
+        - heatmaps[b_idx, k_idx, py, px_minus]
+    )
+    dy = (
+        heatmaps[b_idx, k_idx, py_plus, px]
+        - heatmaps[b_idx, k_idx, py_minus, px]
+    )
+
+    valid_interior = (px > 0) & (px < w_map - 1) & (py > 0) & (py < h_map - 1)
+    shift_x[valid_interior] = torch.clamp(dx[valid_interior] * 0.25, -0.5, 0.5)
+    shift_y[valid_interior] = torch.clamp(dy[valid_interior] * 0.25, -0.5, 0.5)
+
+  # 3. Map continuous heatmap coordinates to image pixel space
+  preds = torch.zeros((batch_size, num_keypoints, 2), device=heatmaps.device)
+  preds[:, :, 0] = (px.float() + shift_x) * stride_x
+  preds[:, :, 1] = (py.float() + shift_y) * stride_y
+
+  keypoints = preds.cpu().numpy()
+  confidence = maxvals.cpu().numpy()
+
+  if was_3d:
+    return keypoints[0], confidence[0]
+  return keypoints, confidence
 
 def get_model_backbone(only_features=True):
     model = timm.create_model("hrnet_w32", pretrained=True, f_only=only_features)
+    print(f"Loaded HRNetW32 model with only_features={only_features}. Model architecture:\n{model}")
     return model
 
 def modify_model_get_backbone(model):
@@ -152,498 +197,124 @@ def modify_model_get_backbone(model):
     model.classifier = torch.nn.Identity()
     return model
 
-def predict_pose(model, image_path, device="cuda"):
-    model.eval()
-
-    img = Image.open(image_path).convert("RGB")
-    org_w, org_h = img.size
-
-    # 2. Standard HRNet input dimensions (Height: 256, Width: 192)
-    # HRNet expects a 4:3 aspect ratio rather than a square (256x256)
-    transform = transforms.Compose([
-      transforms.Resize((IN_H, IN_W), interpolation=transforms.InterpolationMode.BILINEAR),
-      transforms.ToTensor(),  # Automatically scales to [0.0, 1.0] and reshapes to (3, 256, 192)
-      transforms.Normalize(
-          mean=hrnet_mean, std=hrnet_std
-      ),
-    ])
-
-    # Apply transformation
-    tensor = transform(img)
-
-    # Add batch dimension
-    print(f"2Input Tensor shape: {tensor.shape}")
-    tensor = tensor.unsqueeze(0).to(device)
-    print(f"Input Tensor shape: {tensor.shape}")
-
-    with torch.no_grad():
-        heatmaps = model(tensor)
-        # Normaize raw logits to [0, 1.0]
-        heatmaps = torch.sigmoid(heatmaps)
-    
-    keypoint_positions, confidence_scores = decode_heatmaps(
-      heatmaps, (org_w, org_h)
-    )
-    return keypoint_positions, confidence_scores
-
-def prepare_key_pts_data(
-    train_images_path: 'str',
-    train_annotations_dict: 'dict',
-    val_images_path: 'str',
-    val_annotations_dict: 'dict',
-    idx_to_class: 'dict',
-    idx_to_keypts: 'dict',
-    batch_size=64,
-    train_transforms=None,
-    val_transforms=None):
-    """
-    Prepares data for key point detection based on the given parameters.
-    Returns data loaders for training and validation.
-    """
-    print("\n--------------- PREPARING HRNET KEYPOINT DETECTOR DATA IN PROGRESS ----------------")
-    # if not train_transforms:
-    #     train_transforms =  transforms.Compose([
-    #         # transforms.RandomHorizontalFlip(),
-    #         # transforms.RandomRotation(degrees=15),
-    #         transforms.ColorJitter(brightness=(0.5, 1.4), contrast=(0.8, 1.5), saturation=0.1)
-    #     ])
-
-    # if not val_transforms:
-    #     val_transforms = transforms.Compose([
-    #     T.ToDtype(torch.float32, scale=True)
-    # ])
-
-    train_dataset = create_keypt_hrnet_dataset(train_images_path, 
-                                        train_annotations_dict,
-                                        train_transforms,
-                                        idx_to_class,
-                                        idx_to_keypts
-                                        )
-
-    val_dataset = create_keypt_hrnet_dataset(val_images_path, 
-                                        val_annotations_dict,
-                                        val_transforms,
-                                        idx_to_class,
-                                        idx_to_keypts) 
-    
-    # Data loaders
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
-    return train_dataset, val_dataset, train_loader, val_loader
-
-def start_hrnet_training_validation(
-  model, 
-  train_loader,
-  val_loader,
-  idx_to_class,
-  idx_to_keypts,
-  optimizer,
-  lr_scheduler,
-  loss_func,
-  num_epochs,
-  device,
-  samples_to_display=0,
-  batch_size=64,
-  output_path=".",
-  comparison_images=0,
-  score_threshold=0.0,
-  display=False):
-  """
-  Starts the training and validation loop with the given parameters
-  """
-  print("\n--------------- TRAINING & VALIDATION IN PROGRESS ----------------")
-  model_name = model.__class__.__name__
-  print(f"""
-            Model: {model_name}
-            Total Training Images: {len(train_loader.dataset)}
-            Total Validation Images: {len(val_loader.dataset)}
-            Id to Class: {idx_to_class}
-            Id to Keypoints: {idx_to_keypts}
-            Optimizer: {optimizer}
-            Loss Func: {loss_func}
-            Total Epochs: {num_epochs}
-            Device: {device}
-            Batch Size: {batch_size}
-            Output path: {output_path}
-            Comparison Images: {comparison_images}
-            Score Threshold: {score_threshold}\n
-            Display: {display}
-              """)
-
-  # Setting up the path for output and analytics and convert ids to names
-  model_path, artifacts_path, analytics_path, epoch_results_path = create_keypts_output_infrastructure(output_path, model_name)
-
-  # Display samples of dataset images 
-  train_imgs = create_random_keypts_dataset_images(train_loader.dataset, idx_to_keypts, num_images=samples_to_display, title=f"{model_name}_{samples_to_display}_Training_Samples", artifacts_path=artifacts_path)
-  val_imgs = create_random_keypts_dataset_images(val_loader.dataset, idx_to_keypts, num_images=samples_to_display, title=f"{model_name}_{samples_to_display}_Validation_Samples", artifacts_path=artifacts_path)
-
-  if display:
-    train_imgs.show()
-    val_imgs.show()
-
-  comparison_indexes = None
-  if comparison_images > 0:
-      comparison_indexes = [random.randint(0, len(val_loader.dataset) - 1) for _ in range(comparison_images)]
-
-  # Training and validation through epochs
-  model = model.to(device)
-  global steps
-  steps = 0
-  best_median_px_error = math.inf 
-  best_validation_loss = math.inf
-  for epoch in range(num_epochs):
-    avg_train_loss = train_one_epoch(model, train_loader, device, optimizer,loss_func, epoch, num_epochs, batch_size, analytics_path)
-    eval_result = evaluate_one_epoch_with_pr(model, val_loader, device, loss_func, epoch, num_epochs, batch_size)
-
-    # Update the learning rate scheduler after each epoch
-    lr_scheduler.step()  
-
-    # Append train loss to the eval_result  and change to create a dataframe for output
-    res = {
-      EPOCH: [epoch + 1],
-      TRAIN_LOSS: [avg_train_loss],
-      VALIDATION_LOSS: [eval_result[VALIDATION_LOSS]],
-      MEAN_PIXEL_ERROR: [eval_result[MEAN_PIXEL_ERROR]],
-      MEDIAN_PIXEL_ERROR: [eval_result[MEDIAN_PIXEL_ERROR]],
-      PRECISION: [eval_result[PRECISION]],
-      RECALL: [eval_result[RECALL]],
-      F1_SCORE: [eval_result[F1_SCORE]],
-      LR: [lr_scheduler.get_last_lr()[0]]
-    }
-    print(res)
-    if analytics_path:
-      write_to_csv(res, epoch_results_path)
-
-    # Save the best model for least pixel error and least validation loss
-    curr_median_pixel_error = eval_result[MEDIAN_PIXEL_ERROR]
-    curr_validation_loss = eval_result[VALIDATION_LOSS]
-    if curr_median_pixel_error < best_median_px_error and curr_validation_loss < best_validation_loss:
-      best_median_px_error = curr_median_pixel_error
-      best_validation_loss = curr_validation_loss
-      print(f"Updating best median pixel error: {best_median_px_error} validation loss: {best_validation_loss} and saving model")
-      torch.save(model.state_dict(), model_path)
-    
-    comp_img = create_groundtruth_prediction_comparison(model, device, val_loader.dataset, comparison_indexes, epoch + 1, idx_to_keypts, score_threshold=score_threshold, artifacts_path=artifacts_path)
-    if display:
-      comp_img.show()
-    
-  generate_final_analytics(analytics_path, epoch_results_path, artifacts_path)
-
-  print("\n--------------- TRAINING & VALIDATION COMPLETE ----------------")
-
-def train_one_epoch(model, train_loader, device, optimizer, loss_func, epoch, num_epochs, batch_size, analytics_path):
-  """
-  Trains a single epoch of the HRnet pose estimator
-  """
-  model.train()
-  running_train_loss = 0
-  images_so_far = 0
-  pbar = pbar = tqdm.tqdm(train_loader, desc=f"Epoch {epoch + 1}/{num_epochs} [Train]")
-  for idx,(images, target_heatmaps, target_mask, class_id) in enumerate(pbar, start=1):
-    images = images.to(device) # required shape (batch_size, 3, 256, 192)
-    target_heatmaps = target_heatmaps.to(device) # required shape (batch_size, num_keypts, 64, 48)
-    target_mask = target_mask.to(device) # required shape (batch_size, num_keypts, 1)
-    optimizer.zero_grad()
-    pred_heatmaps = model(images)# required shape (batch_size, num_keypts, 64, 48) i.e. same as target_heatmaps
-    
-    # Raw element wise squared differences [batch_size, num_keypts, 64, 48]
-    raw_loss = loss_func(pred_heatmaps, target_heatmaps)
-
-    # Average spatial dimension loss
-    avg_kpt_loss = raw_loss.mean(dim=[2, 3])
-
-    # Visibility mask 
-    masked_loss = avg_kpt_loss * target_mask.squeeze(-1)
-    valid_keypoints = torch.clamp(target_mask.sum(), min=1.0) # avoid div by zero if there are no valid key_pts
-    loss = 0.5 * (masked_loss.sum() / valid_keypoints)
-
-    # Backward pass & parameter optimization
-    loss.backward()
-    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-    optimizer.step()
-
-    # Running loss 
-    running_train_loss += loss.item()
-    images_so_far += len(images)
-    curr_avg_loss = running_train_loss / idx
-    global steps
-    steps += 1
-    pbar.set_postfix(steps=f"{steps}", images=f"{images_so_far} / {len(train_loader.dataset)}", avg_loss=f"{curr_avg_loss:.4f}")
-
-    # Save the analytics on a 'step' level
-    result = {
-      EPOCH: [epoch + 1],
-      STEP: [steps],
-      LR: optimizer.param_groups[0]['lr'],
-      LOSS: [curr_avg_loss]
-      }
-    if analytics_path:
-      write_to_csv(result, analytics_path)
-  avg_training_loss = running_train_loss / len(train_loader)
-  return avg_training_loss
-
 @torch.no_grad()
-def evaluate_one_epoch(model, val_loader, device, loss_func, epoch,num_epochs, batch_size):
-  """
-  Evaluates the scores of the validation dataset.
-  """
-  model.eval()
-  pbar = tqdm.tqdm(
-      val_loader, desc=f"Epoch {epoch + 1}/{num_epochs} [Validate]"
-  )
-
-  total_val_loss = 0.0
-  total_valid_keypoints = 0.0
-  total_pixel_distance_error = 0.0
-  pixel_errors = []  # Stores individual keypoint pixel errors
-
-  for idx, (images, target_heatmaps, target_mask, class_id) in enumerate(pbar, start=1):
-    images = images.to(device, non_blocking=True)
-    target_heatmaps = target_heatmaps.to(device, non_blocking=True)
-    target_mask = target_mask.to(device, non_blocking=True)
-
-    pred_heatmaps = model(images)
-
-    # 1. Masked MSE Loss
-    raw_loss = loss_func(pred_heatmaps, target_heatmaps)
-    avg_kpt_loss = raw_loss.mean(dim=[2, 3])  # Spatial reduction -> [B, 24]
-    masked_loss = avg_kpt_loss * target_mask.squeeze(-1)
-
-    batch_valid_kpts = target_mask.sum().item()
-    # Accumulate unnormalized loss sum and keypoint count
-    total_val_loss += 0.5 * masked_loss.sum().item()
-    total_valid_keypoints += batch_valid_kpts
-
-    # 2. Pixel Distance Metrics (256x192 canvas)
-    b, k, h_hm, w_hm = pred_heatmaps.shape
-    pred_flat = pred_heatmaps.reshape(b, k, -1)
-    targ_flat = target_heatmaps.reshape(b, k, -1)
-
-    _, pred_idx = torch.max(pred_flat, dim=2)
-    _, targ_idx = torch.max(targ_flat, dim=2)
-
-    pred_x = (pred_idx % w_hm).float() * 4.0
-    pred_y = (pred_idx // w_hm).float() * 4.0
-    targ_x = (targ_idx % w_hm).float() * 4.0
-    targ_y = (targ_idx // w_hm).float() * 4.0
-
-    euclidean_dist = torch.sqrt(
-        (pred_x - targ_x) ** 2 + (pred_y - targ_y) ** 2
-    )
-
-    valid_mask = target_mask.squeeze(-1) > 0
-    if valid_mask.any():
-      valid_errs = euclidean_dist[valid_mask].cpu().numpy()
-      total_pixel_distance_error += valid_errs.sum()
-      pixel_errors.extend(valid_errs.tolist())
-
-    # Running display normalized by keypoints seen so far
-    running_norm = max(total_valid_keypoints, 1.0)
-    running_avg_loss = total_val_loss / running_norm
-    running_pixel_err = total_pixel_distance_error / running_norm
-
-    pbar.set_postfix(
-        val_loss=f"{running_avg_loss:.5f}",
-        mean_px_err=f"{running_pixel_err:.2f}px",
-    )
-
-  # Final epoch reductions
-  final_norm = max(total_valid_keypoints, 1.0)
-  avg_val_loss = total_val_loss / final_norm
-  final_mean_pixel_err = total_pixel_distance_error / final_norm
-  final_median_pixel_error = (
-      float(np.median(pixel_errors)) if pixel_errors else 0.0
-  )
-  return final_mean_pixel_err, final_median_pixel_error, avg_val_loss
-
-def evaluate_one_epoch_with_pr(
+def create_groundtruth_prediction_comparison(
     model,
-    val_loader,
     device,
-    loss_func,
+    val_dataset,
+    image_indexes,
     epoch,
-    num_epochs,
-    conf_thresh=CONFIDENCE_THRESHOLD,
-    dist_thresh=DISTANCE_THRESHOLD,
+    id_to_keypts,
+    ds_mean,
+    ds_std,
+    input_size,
+    score_threshold=0.0,
+    artifacts_path=None,
 ):
   """
-  Evaluates validation loss, pixel errors, and Precision/Recall/F1 score.
-  """
+    Creates and returns a grid of side-by-side image comparisons of ground-truth keypoints
+    with predicted keypoints.
+    """
+  if not val_dataset or not image_indexes:
+    print(
+        f"{create_groundtruth_prediction_comparison.__name__}: No dataset"
+        " and/or images provided"
+    )
+    return
 
+  input_height, input_width = input_size
+  img_tensors = []
   model.eval()
-  pbar = tqdm.tqdm(
-      val_loader, desc=f"Epoch {epoch + 1}/{num_epochs} [Validate]"
+  print(f"Creating comparison visualization for epoch {epoch}...")
+
+  for sample_idx in image_indexes:
+    image, target_heatmaps, target_mask, class_id = val_dataset[sample_idx]
+
+    # --- 1. Ground Truth Image & Keypoints ---
+    # Pass 3D target_heatmaps [K, H, W] so decode_heatmaps returns (K, 2) and (K,) directly
+    gt_kpts, gt_confs = decode_heatmaps(
+        target_heatmaps, img_size=(input_height, input_width)
+    )
+
+    adjusted_gt_kpts, valid_gt_confs, valid_gt_names = [], [], []
+    for k_idx, kp in enumerate(gt_kpts):
+      if target_mask[k_idx].item() == 0 or gt_confs[k_idx] <= 0:
+        continue
+      adjusted_gt_kpts.append((float(kp[0]), float(kp[1])))
+      valid_gt_confs.append(float(gt_confs[k_idx]))
+      valid_gt_names.append(id_to_keypts[k_idx])
+
+    denorm_img = denormalize_image_tensor(image, ds_mean, ds_std)
+    gt_pil = get_pil_image_from_torch_tensor(denorm_img)
+    gt_pil = annotate_key_points_on_image(
+        gt_pil,
+        keypoints=adjusted_gt_kpts,
+        names=valid_gt_names,
+        confidences=valid_gt_confs,
+        output_path=None,
+        show=False,
+    )
+    img_tensors.append(TF.to_tensor(gt_pil))
+
+    # --- 2. Predicted Image & Keypoints ---
+    pred_heatmaps = model(image.unsqueeze(0).to(device))
+    # Index [0] on 4D output [1, K, H, W] -> [K, H, W] so decode_heatmaps returns (K, 2)
+    pred_kpts, pred_confs = decode_heatmaps(
+        pred_heatmaps[0], img_size=(input_height, input_width)
+    )
+
+    adjusted_pred_kpts, valid_pred_confs, valid_pred_names = [], [], []
+    for k_idx, kp in enumerate(pred_kpts):
+      if pred_confs[k_idx] < score_threshold:
+        continue
+      adjusted_pred_kpts.append((float(kp[0]), float(kp[1])))
+      valid_pred_confs.append(float(pred_confs[k_idx]))
+      valid_pred_names.append(id_to_keypts[k_idx])
+
+    pred_pil = get_pil_image_from_torch_tensor(denorm_img)
+    pred_pil = annotate_key_points_on_image(
+        pred_pil,
+        keypoints=adjusted_pred_kpts,
+        names=valid_pred_names,
+        confidences=valid_pred_confs,
+        output_path=None,
+        show=False,
+    )
+    img_tensors.append(TF.to_tensor(pred_pil))
+
+  img_grid = gridify_multiple_tensor_images(
+      img_tensors,
+      title=f"After Epoch {epoch}",
+      cols=2,
+      cell_size=(input_width * 2, input_height * 2),
   )
 
-  total_val_loss = 0.0
-  total_valid_keypoints = 0.0
-  total_pixel_distance_error = 0.0
-  pixel_errors = []
+  if artifacts_path and os.path.exists(artifacts_path):
+    output = os.path.join(artifacts_path, f"epoch_{epoch}.jpg")
+    img_grid.save(output)
 
-  total_tp = 0
-  total_fp = 0
-  total_fn = 0
+  return img_grid
 
-  with torch.no_grad():
-    for images, target_heatmaps, target_mask, class_id in pbar:
-      images = images.to(device, non_blocking=True)
-      target_heatmaps = target_heatmaps.to(device, non_blocking=True)
-      target_mask = target_mask.to(device, non_blocking=True)
-
-      # Sigmoid ensures heatmap values map to [0.0, 1.0] for confidence thresholding
-      pred_heatmaps = torch.sigmoid(model(images))
-
-      # 1. Masked MSE Loss
-      raw_loss = loss_func(pred_heatmaps, target_heatmaps)
-      avg_kpt_loss = raw_loss.mean(dim=[2, 3])
-      masked_loss = avg_kpt_loss * target_mask.squeeze(-1)
-
-      batch_valid_kpts = target_mask.sum().item()
-      total_val_loss += 0.5 * masked_loss.sum().item()
-      total_valid_keypoints += batch_valid_kpts
-
-      # 2. Extract peak coordinates and confidences
-      b, k, h_hm, w_hm = pred_heatmaps.shape
-      pred_flat = pred_heatmaps.reshape(b, k, -1)
-      targ_flat = target_heatmaps.reshape(b, k, -1)
-
-      pred_confs, pred_idx = torch.max(pred_flat, dim=2)
-      _, targ_idx = torch.max(targ_flat, dim=2)
-
-      # Scale to 256x192 canvas
-      pred_x = (pred_idx % w_hm).float() * 4.0
-      pred_y = (pred_idx // w_hm).float() * 4.0
-      targ_x = (targ_idx % w_hm).float() * 4.0
-      targ_y = (targ_idx // w_hm).float() * 4.0
-
-      euclidean_dist = torch.sqrt(
-          (pred_x - targ_x) ** 2 + (pred_y - targ_y) ** 2
-      )
-
-      # 3. Ground Truth vs Prediction Masks
-      is_gt_visible = target_mask.squeeze(-1) > 0  # [B, 24]
-      is_pred_positive = pred_confs >= conf_thresh  # [B, 24]
-      is_within_dist = euclidean_dist <= dist_thresh  # [B, 24]
-
-      # TP: GT visible, predicted positive, and within pixel threshold
-      tp = (is_gt_visible & is_pred_positive & is_within_dist).sum().item()
-
-      # FP: Predicted positive, but either GT was absent OR location was wrong
-      fp = (is_pred_positive & (~is_gt_visible | ~is_within_dist)).sum().item()
-
-      # FN: GT was visible, but either predicted negative OR location was wrong
-      fn = (is_gt_visible & (~is_pred_positive | ~is_within_dist)).sum().item()
-
-      total_tp += tp
-      total_fp += fp
-      total_fn += fn
-
-      # Pixel error tracking on ground-truth visible keypoints
-      if is_gt_visible.any():
-        valid_errs = euclidean_dist[is_gt_visible].cpu().numpy()
-        total_pixel_distance_error += valid_errs.sum()
-        pixel_errors.extend(valid_errs.tolist())
-
-  # 4. Final Metric Computations
-  final_norm = max(total_valid_keypoints, 1.0)
-  final_val_loss = total_val_loss / final_norm
-  final_mean_pixel_err = total_pixel_distance_error / final_norm
-  final_median_pixel_err = (
-      float(np.median(pixel_errors)) if pixel_errors else 0.0
-  )
-
-  precision = (
-      total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 0.0
-  )
-  recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 0.0
-  f1_score = (
-      (2 * precision * recall) / (precision + recall)
-      if (precision + recall) > 0
-      else 0.0
-  )
-
-  return {
-      EPOCH: epoch + 1,
-      VALIDATION_LOSS: final_val_loss,
-      MEAN_PIXEL_ERROR: final_mean_pixel_err,
-      MEDIAN_PIXEL_ERROR: final_median_pixel_err,
-      PRECISION: precision,
-      RECALL: recall,
-      F1_SCORE: f1_score
-  }
-
-@torch.no_grad()
-def create_groundtruth_prediction_comparison(model, device, val_dataset, image_indexes, epoch, id_to_keypts, score_threshold=0.0, artifacts_path=None):
-    """
-    Creates and returns a grid of side by side image comparion of groundtruth keypoints
-    with the predicted keypoints. Saves it if necessary.
-    """
-    if not val_dataset or not image_indexes:
-        print(f"{create_groundtruth_prediction_comparison.__name__}No dataset and/or images for groundtruth viewing")
-        return
-    img_tensors = []
-    model.eval()
-    print(f"Creating comparison visualization for epoch {epoch}... ")
-    for idx in image_indexes:
-      image, target_heatmaps, target_mask, class_id = val_dataset[idx]
-      target_heatmaps =target_heatmaps.unsqueeze(0)
-
-      adjusted_kpts = []
-      confs = []
-      names = []
-
-      # Ground truth image and keypoints
-      keypts, confidences = decode_heatmaps(target_heatmaps)
-      for idx, kp in enumerate(keypts):
-        h = kp[0]
-        w = kp[1]
-        adjusted_kpts.append((h, w))
-        confs.append(confidences[idx])
-        names.append(id_to_keypts[idx])
-      denorm_img = denormalize_image_tensor(image, hrnet_mean, hrnet_std)
-      pil_img = get_pil_image_from_torch_tensor(denorm_img)
-      pil_img = annotate_key_points_on_image(pil_img, keypoints=adjusted_kpts, names=names,  confidences=confs, output_path=None, show=False)
-      img_tensors.append(TF.to_tensor(pil_img))
-
-      # Predicted keypoints 
-      adjusted_kpts = []
-      confs = []
-      names = []
-      image = image.unsqueeze(0).to(device)
-      pred_heatmaps = torch.sigmoid(model(image))
-      keypts, confidences = decode_heatmaps(pred_heatmaps)
-      for idx, kp in enumerate(keypts):
-        w = kp[0]
-        h = kp[1]
-        adjusted_kpts.append((h, w))
-        confs.append(confidences[idx])
-        names.append(id_to_keypts[idx])
-      
-      denorm_img = denormalize_image_tensor(image.squeeze(0), hrnet_mean, hrnet_std)
-      pil_img = get_pil_image_from_torch_tensor(denorm_img)
-      pil_img = annotate_key_points_on_image(pil_img, keypoints=adjusted_kpts, names=names,  confidences=confs, output_path=None, show=False)
-      img_tensors.append(TF.to_tensor(pil_img))
-
-    img_grid = gridify_multiple_tensor_images(img_tensors, title=f"After Epoch {epoch}", cols=2, cell_size=(IN_W * 2 , IN_H * 2))
-
-    # save if artifacts path is provided
-    if os.path.exists(artifacts_path):
-        img_name = f"epoch_{epoch}.jpg"
-        output = os.path.join(artifacts_path, img_name)
-        img_grid.save(output)
-    return img_grid
-
-def create_random_keypts_dataset_images(dataset, id_to_keypts, num_images=0, title="", padding=10, class_colors=["blue", "red", "green"], artifacts_path=None):
+def create_random_keypts_dataset_images(dataset,
+                                        id_to_keypts,
+                                        ds_mean,
+                                        ds_std,
+                                        input_size,
+                                        num_images=0,
+                                        title="",
+                                        padding=10,
+                                        class_colors=["blue", "red", "green"],
+                                        artifacts_path=None):
   """
   Creates and returns a grid of 'num_images' random images from the given 'dataset'
   and adds a title and padding if requested. Saves it if necessary.
   """
   if not dataset:
-      print(f"{create_random_dataset_images.__name__} No dataset provided to draw samples")
+      print(f"{create_random_keypts_dataset_images.__name__} No dataset provided to draw samples")
       return
 
   if  num_images <= 0:
-      print(f"{create_random_dataset_images.__name__} Number of images to draw <= 0")
+      print(f"{create_random_keypts_dataset_images.__name__} Number of images to draw <= 0")
       return
 
   indexes = [random.randint(0, len(dataset) - 1) for _ in range(num_images)]
@@ -651,10 +322,7 @@ def create_random_keypts_dataset_images(dataset, id_to_keypts, num_images=0, tit
 
   for idx in indexes:
       image, heatmaps, target_mask, class_id = dataset[idx]
-      #image.show()
-      heatmaps = heatmaps.unsqueeze(0)
-      keypts, confidences = decode_heatmaps(heatmaps)
-
+      keypts, confidences = decode_heatmaps(heatmaps, input_size)
       # Drawing the image back with keypoints
       adjusted_kpts = []
       confs = []
@@ -662,14 +330,16 @@ def create_random_keypts_dataset_images(dataset, id_to_keypts, num_images=0, tit
       for idx, kp in enumerate(keypts):
         if confidences[idx] <= 0:
           continue
-        h = kp[0]
-        w = kp[1]
-        adjusted_kpts.append((h, w))
+        x = kp[0]
+        y = kp[1]
+        adjusted_kpts.append((x, y))
         confs.append(confidences[idx])
         names.append(id_to_keypts[idx])
-      denorm_img = denormalize_image_tensor(image, hrnet_mean, hrnet_std)
+      denorm_img = denormalize_image_tensor(image, ds_mean, ds_std)
       pil_img = get_pil_image_from_torch_tensor(denorm_img)
       pil_img = annotate_key_points_on_image(pil_img, keypoints=adjusted_kpts, names=names,  confidences=confs, output_path=None, show=False)
+      #pil_img.show()
+      
       img_tensors.append(TF.to_tensor(pil_img))
   img_grid = gridify_multiple_tensor_images(img_tensors, title=title)
   # save if artifacts path is provided
@@ -679,82 +349,196 @@ def create_random_keypts_dataset_images(dataset, id_to_keypts, num_images=0, tit
       img_grid.save(output)
   return img_grid
 
-def infer_on_image(model, pil_img, id_to_keypoints):
+@torch.no_grad()
+def infer_on_image(
+    model,
+    pil_img,
+    id_to_keypoints,
+    ds_mean,
+    ds_std,
+    input_size,
+    score_threshold=0.0,
+):
   """
-  Infers on an image
-  """
+    Infers on a PIL image with the given model and returns the annotated PIL image and inference time.
+    """
+  device = "cuda" if torch.cuda.is_available() else "cpu"
   model.eval()
-  pil_img = pil_img.convert('RGB')
-  image_resized = pil_img.resize((IN_W, IN_H), Image.BILINEAR)
+  model = model.to(device)
+
+  pil_img = pil_img.convert("RGB")
+  input_height, input_width = input_size
+  image_resized = pil_img.resize((input_width, input_height), Image.BILINEAR)
+
   transform = transforms.Compose([
-                transforms.ToTensor(),
-                transforms.Normalize(mean=hrnet_mean, std= hrnet_std)
-            ])
-  image_tensor = transform(image_resized)
-  image_tensor = image_tensor.unsqueeze(0)
-  with torch.no_grad():
-    begin = timeit.default_timer()
-    pred_heatmaps = torch.sigmoid(model(image_tensor))
-    end = timeit.default_timer()
-    keypts, confidences = decode_heatmaps(pred_heatmaps)
+      transforms.ToTensor(),
+      transforms.Normalize(mean=ds_mean, std=ds_std),
+  ])
+  image_tensor = transform(image_resized).unsqueeze(0).to(device)
+
+  if device == "cuda":
+    torch.cuda.synchronize()
+  begin = timeit.default_timer()
+
+  pred_heatmaps = model(image_tensor)
+
+  if device == "cuda":
+    torch.cuda.synchronize()
+  end = timeit.default_timer()
+
+  # Pass 3D [K, H, W] slice so decode_heatmaps returns (K, 2) and (K,) directly
+  keypts, confidences = decode_heatmaps(pred_heatmaps[0], input_size)
+
   adjusted_kpts = []
   confs = []
   names = []
-  for idx, kp in enumerate(keypts):
-      w = kp[0]
-      h = kp[1]
-      adjusted_kpts.append((h, w))
-      confs.append(confidences[idx])
-      names.append(id_to_keypoints[idx])
-
-  denorm_img = denormalize_image_tensor(image_tensor.squeeze(0), hrnet_mean, hrnet_std)
-  pil_img = get_pil_image_from_torch_tensor(denorm_img)
-  pil_img = annotate_key_points_on_image(pil_img, keypoints=adjusted_kpts, names=names,  confidences=confs, output_path=None, show=False)
-  inf_time = end - begin
-  return pil_img, inf_time
-
-
-def test_dataset_creation(img_dir, anno_dict, idx_to_class, idx_to_keypts):
-  """
-  Simple test to create a dataset with heatmaps, get the first item from it,
-  decode the heatmaps back to keypoints, and then draw them back on the image.
-  """
-  dog_dataset = create_keypt_hrnet_dataset(
-        img_dir,
-        annotations_dict=anno_dict,
-        transforms=None,
-        idx_to_class=idx_to_class,
-        idx_to_keypts=idx_to_keypts,
-        input_size=(IN_H, IN_W),
-        sigma=2)
-
-  print(f"Length of dataset {len(dog_dataset)}")
-  print(f"Getting first img, heatmap item in dataset ....")
-  img, target_heatmaps, target_mask, class_id = dog_dataset[0]
-  print(f"Image Shape: {img.shape}")
-  print(f"Target mask: {target_mask}")
-  
-  # Adding batch dim to heatmaps
-  target_heatmaps = target_heatmaps.unsqueeze(0)
-  print(f"Decoding heatmaps\ntarget_heapmaps: Shape: {target_heatmaps.shape} Value:{target_heatmaps}")
-  keypts, confidences = decode_heatmaps(target_heatmaps)
-  print(f"Total keypoints: {len(keypts)} Keypoint: {keypts} Confidences:\n{confidences}")
-  
-  # Drawing the image back with keypoints
-  adjusted_kpts = []
-  confs = []
-  names = []
-  for idx, kp in enumerate(keypts):
-    if confidences[idx] <= 0:
+  for k_idx, kp in enumerate(keypts):
+    if confidences[k_idx] < score_threshold:
       continue
-    h = kp[0]
-    w = kp[1]
-    adjusted_kpts.append((h, w))
-    confs.append(confidences[idx])
-    names.append(idx_to_keypts[idx])
-  denorm_img = denormalize_image_tensor(img, hrnet_mean, hrnet_std)
-  pil_img = get_pil_image_from_torch_tensor(denorm_img)
-  annotate_key_points_on_image(pil_img, keypoints=adjusted_kpts, names=names,  confidences=confs, output_path=None, show=True)
+    x, y = float(kp[0]), float(kp[1])
+    adjusted_kpts.append((x, y))
+    confs.append(float(confidences[k_idx]))
+    names.append(id_to_keypoints[k_idx])
+
+  # Reuse image_resized directly (no need to denormalize a GPU tensor)
+  annotated_img = annotate_key_points_on_image(
+      image_resized.copy(),
+      keypoints=adjusted_kpts,
+      names=names,
+      confidences=confs,
+      output_path=None,
+      show=False,
+  )
+  inf_time = end - begin
+  return annotated_img, inf_time
+
+@torch.no_grad()
+def evaluate_per_keypoint_errors(model,
+                                 val_loader,
+                                 pck_thresh=16.0,
+                                 index_to_keypoints=None):
+  if not index_to_keypoints:
+    print("Unable to evaluate per keypoint errors without index_to_keypoints mapping provided. Using default names.")
+    return
+  device = "cuda" if torch.cuda.is_available() else "cpu"
+  model.eval()
+  num_keypoints = len(index_to_keypoints)
+
+  # GPU accumulators per keypoint channel [K]
+  kpt_dist_sum = torch.zeros(
+      num_keypoints, device=device, dtype=torch.float64
+  )
+  kpt_correct_pck = torch.zeros(
+      num_keypoints, device=device, dtype=torch.float64
+  )
+  kpt_valid_count = torch.zeros(
+      num_keypoints, device=device, dtype=torch.float64
+  )
+
+  # Store all valid distances per channel for median & 90th percentile (outlier) calculation
+  channel_errors = [[] for _ in range(num_keypoints)]
+
+  for images, target_heatmaps, target_mask, _ in tqdm.tqdm(
+      val_loader, desc="Inspecting Keypoints"
+  ):
+    images = images.to(device, non_blocking=True)
+    target_heatmaps = target_heatmaps.to(device, non_blocking=True)
+    target_mask = target_mask.to(device, non_blocking=True)
+
+    raw_heatmaps = model(images)
+    b, k, h_hm, w_hm = raw_heatmaps.shape
+
+    pred_flat = raw_heatmaps.reshape(b, k, -1)
+    targ_flat = target_heatmaps.reshape(b, k, -1)
+
+    _, pred_idx = torch.max(pred_flat, dim=2)
+    _, targ_idx = torch.max(targ_flat, dim=2)
+
+    px = (pred_idx % w_hm).long()
+    py = (pred_idx // w_hm).long()
+    targ_x = (targ_idx % w_hm).float() * 4.0
+    targ_y = (targ_idx // w_hm).float() * 4.0
+
+    # Vectorized continuous sub-pixel refinement
+    px_plus = torch.clamp(px + 1, max=w_hm - 1)
+    px_minus = torch.clamp(px - 1, min=0)
+    py_plus = torch.clamp(py + 1, max=h_hm - 1)
+    py_minus = torch.clamp(py - 1, min=0)
+
+    b_idx = torch.arange(b, device=device).view(b, 1).expand(b, k)
+    k_idx = torch.arange(k, device=device).view(1, k).expand(b, k)
+
+    dx = (
+        raw_heatmaps[b_idx, k_idx, py, px_plus]
+        - raw_heatmaps[b_idx, k_idx, py, px_minus]
+    )
+    dy = (
+        raw_heatmaps[b_idx, k_idx, py_plus, px]
+        - raw_heatmaps[b_idx, k_idx, py_minus, px]
+    )
+
+    valid_interior = (px > 0) & (px < w_hm - 1) & (py > 0) & (py < h_hm - 1)
+    shift_x = torch.zeros_like(dx)
+    shift_y = torch.zeros_like(dy)
+
+    shift_x[valid_interior] = (
+        torch.clamp(dx[valid_interior] * 0.25, -0.5, 0.5) * 4.0
+    )
+    shift_y[valid_interior] = (
+        torch.clamp(dy[valid_interior] * 0.25, -0.5, 0.5) * 4.0
+    )
+    pred_x = (px.float() * 4.0) + shift_x
+    pred_y = (py.float() * 4.0) + shift_y
+
+    euclidean_dist = torch.sqrt(
+        (pred_x - targ_x) ** 2 + (pred_y - targ_y) ** 2
+    )  # [B, K]
+    is_visible = target_mask.squeeze(-1) > 0  # [B, K]
+
+    # Accumulate per-channel totals
+    valid_dists = torch.where(
+        is_visible, euclidean_dist, torch.zeros_like(euclidean_dist)
+    )
+    kpt_dist_sum += valid_dists.sum(dim=0)
+    kpt_correct_pck += ((euclidean_dist <= pck_thresh) & is_visible).sum(dim=0)
+    kpt_valid_count += is_visible.sum(dim=0)
+
+    # Collect per-channel arrays for median/P90 diagnostics
+    dist_cpu = euclidean_dist.cpu().numpy()
+    vis_cpu = is_visible.cpu().numpy()
+    for ki in range(k):
+      valid_k = dist_cpu[vis_cpu[:, ki], ki]
+      if len(valid_k) > 0:
+        channel_errors[ki].extend(valid_k.tolist())
+
+  # Build summary DataFrame
+  rows = []
+  for ki in range(num_keypoints):
+    errs = np.array(channel_errors[ki])
+    count = int(kpt_valid_count[ki].item())
+    mean_err = (kpt_dist_sum[ki] / max(count, 1)).item()
+    pck = (kpt_correct_pck[ki] / max(count, 1)).item() * 100.0
+    med_err = float(np.median(errs)) if len(errs) > 0 else 0.0
+    p90_err = float(np.percentile(errs, 90)) if len(errs) > 0 else 0.0
+
+    rows.append({
+        "Channel": ki,
+        "Keypoint": (
+            index_to_keypoints[ki] if ki < len(index_to_keypoints) else f"Kpt_{ki}"
+        ),
+        "Visible_Count": count,
+        "Mean_PX_Error": round(mean_err, 2),
+        "Median_PX_Error": round(med_err, 2),
+        "P90_PX_Error": round(p90_err, 2),
+        "PCK@0.05 (%)": round(pck, 1),
+    })
+
+  report_df = pd.DataFrame(rows).sort_values(
+      by="Mean_PX_Error", ascending=False
+  )
+  print(report_df.to_string(index=False))
+  report_df.to_csv("per_keypoint_errors.csv", index=False)
+  return report_df
 
 def get_trained_model(model_path, num_keypoints=9):
   model = get_model_backbone(False)
@@ -770,76 +554,9 @@ def get_trained_model(model_path, num_keypoints=9):
     state_dict = checkpoint["state_dict"]
   else:
     state_dict = checkpoint  # The checkpoint is the raw OrderedDict
-
-    # 4. Load weights into the model
-    model.load_state_dict(state_dict)
-  
-  return model
-
-def run_keydet_training():
-   # Load the dog pose dataset and train the model
-  load_keypts_env()
-  train_img_dir = os.getenv("KEYPT_DETECTION_TRAIN_IMAGES_PATH")
-  train_anno_dir = os.getenv("KEYPT_DETECTION_TRAIN_ANNOTATIONS_PATH")
-  val_img_dir = os.getenv("KEYPT_DETECTION_VALIDATE_IMAGES_PATH")
-  val_anno_dir = os.getenv("KEYPT_DETECTION_VALIDATE_ANNOTATIONS_PATH")
-  
-  train_anno_dict = get_annotation_dict_from_dog_pose_images(train_anno_dir)
-  val_anno_dict = get_annotation_dict_from_dog_pose_images(val_anno_dir)
-  idx_to_class = get_idx_class_dog_pose_dataset()
-  idx_to_keypts = get_idx_keypoints_dog_pose_dataset()
-
-    # Get the modified model
-  model = get_model_backbone(False)
-  model = modify_model_get_backbone(model)
-  model = HRNetCustomPoseEstimator(backbone=model, num_keypoints=len(idx_to_keypts))
-  device = "cuda" if torch.cuda.is_available() else "cpu"
-
-  # To create a test dataset, select an item and display it, uncomment the following line
-  # test_dataset_creation(img_dir, annotations_dict, idx_to_class, idx_to_keypts)
-
-  # Use this section to create train/val set and train the model  
-  train_dataset, val_dataset, train_loader, val_loader = prepare_key_pts_data(
-                                                                  train_img_dir,
-                                                                  train_anno_dict,
-                                                                  val_img_dir,
-                                                                  val_anno_dict,
-                                                                  idx_to_class,
-                                                                  idx_to_keypts)
-
-  num_epochs = int(os.getenv("KEYPT_DETECTION_NUM_EPOCHS", 2))
-  learning_rate = float(os.getenv("KEYPT_DETECTION_LEARNING_RATE", 0.0001))
-  #optimizer = torch.optim.SGD(filter(lambda p: p.requires_grad, model.parameters()), lr=learning_rate)
-  optimizer = torch.optim.Adam(filter(lambda p: p.requires_grad, model.parameters()), 
-                               lr=learning_rate, betas=(0.9, 0.999),
-                                eps=1e-8,
-                                weight_decay=1e-4)
-
-  lr_scheduler = CosineAnnealingLR(optimizer, T_max=num_epochs, eta_min=1e-5)
-  
-  loss_func = nn.MSELoss(reduction="none") # 'none' enables manual visibility masking
-  output_path = os.getenv("KEYPT_DETECTION_OUTPUT_PATH")
-  samples = int(os.getenv("KEYPT_DETECTION_NUM_SAMPLES"))
-  comparisions = int(os.getenv("KEYPT_DETECTION_COMPARISION_SAMPLES"))
-  start_hrnet_training_validation(
-                                  model, 
-                                  train_loader,
-                                  val_loader,
-                                  idx_to_class,
-                                  idx_to_keypts,
-                                  optimizer,
-                                  lr_scheduler,
-                                  loss_func,
-                                  num_epochs,
-                                  device,
-                                  samples_to_display=samples,
-                                  batch_size=64,
-                                  output_path=output_path,
-                                  comparison_images=comparisions,
-                                  score_threshold=CONFIDENCE_THRESHOLD,
-                                  display=True
-                                  )
-
+  # 4. Load weights into the model
+  model.load_state_dict(state_dict)
+  return model.to(device)
 
 if __name__ == "__main__":
-  run_keydet_training()
+  print(f"Use the key_pt_det_script.py to use and train with this model")

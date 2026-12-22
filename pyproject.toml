@@ -13,6 +13,7 @@ dependencies = [
     "torchvision",
     "torchmetrics",
     "transformers",
+    "opencv-python",
     "Pillow",
     "matplotlib",
     "python-dotenv",
@@ -25,6 +26,7 @@ dependencies = [
     "pycocotools",
     "numpy",
     "timm",
+    "openvino"
 ]
 
 [tool.setuptools.packages.find]
