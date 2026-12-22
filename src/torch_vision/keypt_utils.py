@@ -1,6 +1,7 @@
 
 
 import os
+import json
 from datetime import datetime
 from PIL import Image, ImageDraw, ImageFont
 from pathlib import Path
@@ -8,7 +9,7 @@ from dotenv import load_dotenv
 from xml.etree import ElementTree as ET
 from torchvision.transforms import v2 as T
 from utils.model_utils import read_from_csv
-from utils.data_plotter import plot_x_y, plot_multiX_y, plot_multiY_x
+from utils.data_plotter import plot_x_y, plot_multiY_x
 
 ENV_FILE_NAME = ".env.keypts_detection"
 LR="Lr"
@@ -32,6 +33,7 @@ EPOCH_PIXEL_ERROR_PLOT="pixel_errors.jpg"
 EPOCH_TRAIL_VAL_LOSS="train_vs_validate_loss.jpg"
 EPOCH_PRF1_PLOT ="precision_recall_f1.jpg"
 
+
 def load_keypts_env():
     """Load .env.keypts_detection from the repository root, independent of cwd."""
     env_file = Path(__file__).resolve().parents[2] / ENV_FILE_NAME
@@ -42,13 +44,14 @@ def load_keypts_env():
     print(f"Loaded environment from {env_file}")
     return env_file
 
-def create_keypts_output_infrastructure(output_path, model_name):
+
+def create_keypts_output_infrastructure(output_path, training_id, model_name):
     """
     Creates the necessary folder strucutures to output the model, artifacts etc.
     """
-    folder_name = datetime.now().strftime(f"%Y%m%d_%H%M") + "_" + model_name
+    folder_name = datetime.now().strftime(f"%Y%m%d_%H%M") + "_" + model_name + "_" + training_id
     final_path = os.path.join(output_path, folder_name)
-    model_path = os.path.join(final_path, model_name + ".pt")
+    model_path = os.path.join(final_path, training_id + "_" + model_name + ".pt")
     artifacts_path = os.path.join(final_path, ARTIFACTS_FOLDER)
     analytics_path = os.path.join(final_path, ANALYTICS_FILE)
     epoch_results_path = os.path.join(final_path, EPOCH_EVAL_RESULTS)
@@ -102,6 +105,34 @@ def generate_final_analytics(analytics_path, epoch_results_path, artifacts_path)
     save_path = os.path.join(artifacts_path, EPOCH_PRF1_PLOT)
     plot_multiY_x(y_values=y_values, y_names=y_names, y_colors=y_colors, x_values=epochs, x_title="Epochs", title="Precision Recall F1Score", save_path=save_path)
 
+def generate_class_keypoints_from_json(file: str) -> 'dict':
+    """
+    Generates the keypoints and class dictionary for keypoint detection from a json file 
+    in this format:
+    {
+    "classes":{"1": "dogs"},
+    "keypoints":
+        {
+            "0": "front_left_paw",
+            "1": "front_left_knee" 
+            :
+        }
+    }
+    Throws an error if not a valid json format.
+    """
+    try:
+        with open(file, "r", encoding="utf-8") as f:
+            kc_map = json.load(f)
+        classes = kc_map["classes"]
+        keypoints = kc_map["keypoints"]
+
+        # Convert the string keys to integers
+        classes = {int(k): v for k, v in classes.items()}
+        keypoints = {int(k): v for k, v in keypoints.items()}
+        
+        return classes, keypoints
+    except Exception as ex:
+        print(f"Error {generate_class_keypoints_from_json.__name__}: {ex}")
 
 def annotate_keypoints_from_xml_images(images_folder, annotations_folder, output_folder, split_extension=True):
     """
